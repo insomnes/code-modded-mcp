@@ -1,0 +1,60 @@
+# code-modded-mcp
+
+Run synchronous JavaScript over a trusted, read-only MCP server. Use one script to call several upstream tools and return the data your MCP client needs. The adapter exposes `code_search` and `code_read` over stdio. Each adapter process connects to one upstream over stdio or Streamable HTTP.
+
+## Install and configure
+
+Download the archive for Linux x86-64 or macOS arm64 from a successful run of the [CI workflow](https://github.com/insomnes/code-modded-mcp/actions/workflows/ci.yml). Extract the archive and place `code-modded-mcp` where your MCP client can run it.
+
+For a local trial, use [examples/fixture.toml](examples/fixture.toml) with Python 3 and launch the adapter from the checkout root. If the client uses a different working directory, set the fixture script path in the profile to an absolute path.
+
+Configure the MCP client to launch the adapter. For clients that use an `mcpServers` object, the entry looks like this.
+
+```json
+{
+  "mcpServers": {
+    "code-mode": {
+      "command": "/path/to/code-modded-mcp",
+      "args": ["--profile", "/path/to/profile.toml"]
+    }
+  }
+}
+```
+
+The profile's `allowlist` contains exact upstream tool names. For stdio, configure `command`, `args`, and `pass_env` under `[upstream]`. The adapter passes `PATH` and the named environment variables to the child. For HTTP, see [examples/streamable-http.toml](examples/streamable-http.toml). Set `bearer_token_env` to the name of an environment variable if the server requires a bearer token. Use HTTPS for remote endpoints.
+
+## Call the adapter
+
+Call `code_search` with `{"query":"fixture_echo"}` to find matching tools and input schemas. Omit `query` to browse all allowed tools. Use the returned `nextOffset` with `offset` to read another page. The `limit` defaults to 20 and accepts values from 1 to 50.
+
+Pass a synchronous JavaScript function body in `code_read`'s `code` argument. The tool returns the script's JSON value in `structuredContent.value`. For example, this script uses the synthetic profile in [examples/fixture.toml](examples/fixture.toml).
+
+```javascript
+const answer = mcp.call("fixture_echo", { readings: [2, 5, 9] });
+if (!answer.ok) return answer.error ?? answer.result;
+const { readings } = answer.result.structuredContent.arguments;
+return { count: readings.length, max: Math.max(...readings) };
+```
+
+`mcp.call(name, arguments)` takes an object as its second argument. Omitting it sends an empty object. A completed tool call returns `{ok, result}`, where `result` carries the upstream MCP tool result. An upstream tool result with `isError: true` sets `ok` to false. A denial, timeout, oversized reply, or transport failure returns `{ok: false, error: {code}}`. A script can keep earlier results and choose its next action after a failed call.
+
+## Permissions and limits
+
+Use upstreams whose behavior and credentials you control. The adapter discovers tools at startup and applies the profile to discovery and every dispatch. A tool that declares `readOnlyHint: false` or `destructiveHint: true` stays unavailable even when allowlisted. Tools with missing hints require an explicit allowlist entry. The upstream controls what each tool does, so restrict its account permissions as well. Restart the adapter when the upstream tool catalog changes.
+
+Each script gets a fresh QuickJS guest in Wasmi. The guest has no network, filesystem, environment variables, or live system clock. The JSON bridge dispatches only allowed tools. Promise results are unsupported.
+
+The defaults allow eight upstream calls per script, ten seconds per call, and a 30-second script deadline. The Wasm memory limit is 64 MiB. The script and final JSON value each have a 64 KiB size limit. Each bridge request is limited to 256 KiB and each reply to 4 MiB. The adapter runs up to four scripts at once. You can lower the time limits with `call_timeout_ms` and `script_timeout_ms` under `[limits]`. When a request times out or the client cancels it, the adapter stops waiting and forwards cancellation to the upstream. The upstream decides whether already dispatched work stops.
+
+## Build from source
+
+Install Rust 1.100 or newer and download [WASI SDK 32](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-32) for your platform. Set the path to the extracted SDK and run the guest build before compiling the Rust binary.
+
+```fish
+env WASI_SDK_PATH=/path/to/wasi-sdk ./scripts/build-guest.sh
+cargo build --locked --release
+```
+
+The guest build downloads and checks the pinned QuickJS-NG source archive. The executable embeds the compiled guest and needs only a profile and an upstream at runtime.
+
+Project code uses [MITNC-1.0](LICENSE). QuickJS-NG and the Rust dependencies retain their upstream licenses.

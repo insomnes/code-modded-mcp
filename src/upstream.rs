@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
     ClientHandler, ServiceExt,
-    model::{PaginatedRequestParams, Tool},
+    model::{PaginatedRequestParams, ProtocolVersion, SubscriptionFilter, Tool},
     service::{NotificationContext, Peer, RoleClient, RunningService},
     transport::{
         TokioChildProcess,
@@ -115,6 +115,32 @@ pub async fn connect(
         }
     };
 
+    // Newer MCP sessions carry change notifications on a subscription.
+    let peer = service.peer();
+    if peer.peer_info().is_some_and(|info| {
+        info.protocol_version >= ProtocolVersion::V_2026_07_28
+            && info
+                .capabilities
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.list_changed == Some(true))
+    }) {
+        let filter = SubscriptionFilter::builder().tools_list_changed().build();
+        let mut watch = timeout(STARTUP_TIMEOUT, peer.listen(filter))
+            .await
+            .context("Upstream tool-change subscription timed out")?
+            .map_err(|_| anyhow::anyhow!("Upstream tool-change subscription failed"))?;
+        ensure!(
+            watch.acknowledged().tools_list_changed == Some(true),
+            "Upstream did not acknowledge tool changes"
+        );
+        let changed = changed.clone();
+        tokio::spawn(async move {
+            // A change or the loss of the subscription invalidates this snapshot.
+            let _ = watch.next().await;
+            changed.cancel();
+        });
+    }
     let tools = timeout(
         STARTUP_TIMEOUT,
         read_catalog(service.peer(), &profile.allowlist),

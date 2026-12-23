@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import threading
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -49,7 +50,7 @@ class Fixture:
                 }
             else:
                 result = {"tools": [tool(name) for name in (
-                    "fixture_error", "fixture_wait", "fixture_large", "fixture_unlisted"
+                    "fixture_error", "fixture_wait", "fixture_large", "fixture_unlisted", "fixture_changed"
                 )]}
         elif method == "tools/call":
             name = params["name"]
@@ -68,6 +69,9 @@ class Fixture:
                 self.record("call", **extra)
                 if name == "fixture_error":
                     result = {"isError": True, "content": [{"type": "text", "text": "fixture error"}]}
+                elif name == "fixture_changed":
+                    deliver({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                    result = tool_result({"changed": True})
                 elif name == "fixture_large":
                     result = tool_result({"text": "a" * (4 * 1024 * 1024)})
                 else:
@@ -133,7 +137,8 @@ def http_server(fixture, token=None):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(data)
 
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 

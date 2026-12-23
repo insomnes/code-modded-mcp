@@ -1,0 +1,8 @@
+# Set the URL and tool names for your HTTP MCP server.
+# Omit bearer_token_env if the server does not require a bearer token.
+allowlist = ["list_items", "get_item"]
+
+[upstream]
+transport = "streamable_http"
+url = "https://mcp.example.com/mcp"
+bearer_token_env = "MCP_BEARER_TOKEN"

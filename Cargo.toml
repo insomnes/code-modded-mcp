@@ -18,9 +18,4 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 toml = "1"
-wasmi = "=2.0.6"
-
-[dev-dependencies]
-axum = "0.8"
-rmcp = { version = "=3.17.0", default-features = false, features = ["transport-streamable-http-server"] }
-tempfile = "3"
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }

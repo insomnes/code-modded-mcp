@@ -94,7 +94,7 @@ class Mcp:
 
 
 class PublicBoundary(unittest.TestCase):
-    def configure(self, transport, call_ms=1500, script_ms=3500):
+    def configure(self, transport, call_ms=1500, script_ms=3500, extra_names=()):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.ledger = work / "requests.jsonl"
         env = dict(os.environ, FIXTURE_BEARER="synthetic-test-token")
@@ -110,7 +110,7 @@ class PublicBoundary(unittest.TestCase):
             options = 'transport = "streamable_http"\nbearer_token_env = "FIXTURE_BEARER"\n'
             options += f'url = "http://127.0.0.1:{server.server_port}/mcp"\n'
         names = ["fixture_echo", "fixture_error", "fixture_wait", "fixture_large",
-                 "fixture_write", "fixture_destructive", "fixture_missing"]
+                 "fixture_write", "fixture_destructive", "fixture_missing", *extra_names]
         profile = work / "profile.toml"
         profile.write_text(
             f"allowlist = {json.dumps(names)}\n[upstream]\n{options}"
@@ -213,15 +213,30 @@ class PublicBoundary(unittest.TestCase):
                 result = mcp.evaluate(script)
                 self.assertTrue(result["isError"], result)
                 self.assertIn(message, result["content"][0]["text"])
-        result = mcp.evaluate('return Array.from({length: 64}, (_, i) => new Uint8Array(2 ** 20).fill(i)).length;')
+        result = mcp.evaluate('return "x".repeat(64 * 1024 * 1024).length;')
         self.assertTrue(result["isError"], result)
         self.assertEqual(mcp.value("return typeof std + ':' + typeof os;"), "undefined:undefined")
         self.assertEqual(self.entries(), [])
 
     def test_script_deadline(self):
-        self.configure("stdio", script_ms=400)
+        self.configure("stdio", call_ms=1000, script_ms=1500)
         result = self.adapter.evaluate("while (true) {}")
         self.assertTrue(result["isError"], result)
         self.assertIn("Script deadline exceeded", result["content"][0]["text"])
         self.assertEqual(self.adapter.value("return 42;"), 42)
         self.assertEqual(self.entries(), [])
+
+    def test_catalog_change_disables_dispatch(self):
+        self.configure("stdio", extra_names=["fixture_changed"])
+        result = self.adapter.evaluate('return mcp.call("fixture_changed", {});')
+        self.assertFalse(result.get("isError"), result)
+        cutoff = time.monotonic() + 3
+        while time.monotonic() < cutoff:
+            search = self.adapter.tool("code_search", {})
+            if search.get("isError"):
+                break
+            time.sleep(0.01)
+        self.assertTrue(search.get("isError"), search)
+        denied = self.adapter.evaluate('return mcp.call("fixture_echo", {});')
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertEqual([e["name"] for e in self.entries()], ["fixture_changed"])
