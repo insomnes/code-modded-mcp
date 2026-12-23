@@ -40,11 +40,11 @@ return { count: readings.length, max: Math.max(...readings) };
 
 ## Permissions and limits
 
-Use upstreams whose behavior and credentials you control. The adapter discovers tools at startup and applies the profile to discovery and every dispatch. A tool that declares `readOnlyHint: false` or `destructiveHint: true` stays unavailable even when allowlisted. Tools with missing hints require an explicit allowlist entry. The upstream controls what each tool does, so restrict its account permissions as well. Restart the adapter when the upstream tool catalog changes.
+Use upstreams whose behavior and credentials you control. The adapter discovers tools at startup and applies the profile to discovery and every dispatch. A tool that declares `readOnlyHint: false` or `destructiveHint: true` stays unavailable even when allowlisted. Tools with missing hints require an explicit allowlist entry. The upstream controls what each tool does, so restrict its account permissions as well. Catalog change notifications arrive asynchronously. Keep the upstream read-only and restart the adapter after changing its tool catalog.
 
 Each script gets a fresh QuickJS guest in Wasmi. The guest has no network, filesystem, environment variables, or live system clock. The JSON bridge dispatches only allowed tools. Promise results are unsupported.
 
-The defaults allow eight upstream calls per script, ten seconds per call, and a 30-second script deadline. The Wasm memory limit is 64 MiB. The script and final JSON value each have a 64 KiB size limit. Each bridge request is limited to 256 KiB and each reply to 4 MiB. The adapter runs up to four scripts at once. You can lower the time limits with `call_timeout_ms` and `script_timeout_ms` under `[limits]`. When a request times out or the client cancels it, the adapter stops waiting and forwards cancellation to the upstream. The upstream decides whether already dispatched work stops.
+The defaults allow eight upstream calls per script, ten seconds per call, and a 30-second script deadline. The Wasm memory limit is 64 MiB. The script and final JSON value each have a 64 KiB size limit. Each bridge request is limited to 256 KiB and each reply to 4 MiB. The adapter runs up to four scripts at once. You can lower the time limits with `call_timeout_ms` and `script_timeout_ms` under `[limits]`. When a request times out or the client cancels it, the adapter stops waiting and attempts to cancel any in-flight upstream call. The upstream decides whether already dispatched work stops.
 
 ## Build from source
 
