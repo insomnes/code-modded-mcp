@@ -1,3 +1,4 @@
+mod codex;
 mod config;
 mod guest;
 mod server;
@@ -28,10 +29,9 @@ async fn main() -> Result<()> {
     let profile = Profile::load(Path::new(&args[1]))?;
     let guest = Guest::compile()?;
     let (upstream, catalog) = upstream::connect(&profile).await?;
-    let server = Adapter::new(upstream.peer().clone(), catalog, guest, &profile)
+    let server = Adapter::new(upstream, catalog, guest, &profile)
         .serve(stdio())
         .await?;
     server.waiting().await?;
-    drop(upstream);
     Ok(())
 }

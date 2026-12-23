@@ -4,10 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rmcp::{
-    model::{CallToolRequestParams, CallToolResult, JsonObject},
-    service::{Peer, RoleClient},
-};
+use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -19,7 +16,7 @@ use wasmi::{
 
 use crate::{
     config::MAX_CALLS,
-    upstream::{Access, Catalog},
+    upstream::{Access, Catalog, Upstream},
 };
 
 const MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -37,7 +34,7 @@ pub struct Guest {
 }
 
 pub struct Execution {
-    pub peer: Peer<RoleClient>,
+    pub peer: Upstream,
     pub catalog: Catalog,
     pub cancelled: CancellationToken,
     pub deadline: Instant,
@@ -50,7 +47,7 @@ pub struct Execution {
 
 impl Execution {
     pub fn new(
-        peer: Peer<RoleClient>,
+        peer: Upstream,
         catalog: Catalog,
         access: Access,
         cancelled: CancellationToken,

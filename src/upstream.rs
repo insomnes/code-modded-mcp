@@ -8,8 +8,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
     ClientHandler, ServiceExt,
-    model::{PaginatedRequestParams, ProtocolVersion, SubscriptionFilter, Tool},
-    service::{NotificationContext, Peer, RoleClient, RunningService},
+    model::{
+        CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams,
+        ProtocolVersion, SubscriptionFilter, Tool,
+    },
+    service::{NotificationContext, RoleClient, RunningService},
     transport::{
         TokioChildProcess,
         streamable_http_client::{
@@ -21,7 +24,10 @@ use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Profile, UpstreamConfig};
+use crate::{
+    codex::CodexAppServer,
+    config::{Profile, UpstreamConfig},
+};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CATALOG_PAGES: usize = 64;
@@ -84,10 +90,84 @@ impl ClientHandler for UpstreamClient {
     }
 }
 
-pub async fn connect(
-    profile: &Profile,
-) -> Result<(RunningService<RoleClient, UpstreamClient>, Catalog)> {
+#[derive(Clone)]
+pub enum Upstream {
+    Mcp(Arc<RunningService<RoleClient, UpstreamClient>>),
+    Codex(Arc<CodexAppServer>),
+}
+
+impl Upstream {
+    pub async fn call_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
+        match self {
+            Self::Mcp(service) => Ok(service.peer().call_tool(params).await?),
+            Self::Codex(codex) => codex.call_tool(params).await,
+        }
+    }
+
+    async fn list_tools(&self, params: Option<PaginatedRequestParams>) -> Result<ListToolsResult> {
+        match self {
+            Self::Mcp(service) => Ok(service.peer().list_tools(params).await?),
+            Self::Codex(codex) => Ok(ListToolsResult::with_all_items(codex.tools().to_vec())),
+        }
+    }
+}
+
+pub async fn connect(profile: &Profile) -> Result<(Upstream, Catalog)> {
     let changed = CancellationToken::new();
+    let upstream = if let UpstreamConfig::CodexAppServer {
+        server,
+        command,
+        pass_env,
+    } = &profile.upstream
+    {
+        let command = upstream_command(command.as_deref().unwrap_or("codex"), pass_env)?;
+        let codex = timeout(
+            STARTUP_TIMEOUT,
+            CodexAppServer::connect(command, server, changed.clone()),
+        )
+        .await
+        .context("Codex App Server initialization timed out")??;
+        Upstream::Codex(Arc::new(codex))
+    } else {
+        Upstream::Mcp(Arc::new(connect_mcp(profile, changed.clone()).await?))
+    };
+    let tools = timeout(
+        STARTUP_TIMEOUT,
+        read_catalog(&upstream, &profile.allowlist, &profile.write_allowlist),
+    )
+    .await
+    .context("Upstream tool discovery timed out")??;
+    ensure!(
+        !changed.is_cancelled(),
+        "Upstream tool catalog changed during discovery"
+    );
+    Ok((
+        upstream,
+        Catalog {
+            tools: Arc::new(tools),
+            changed,
+        },
+    ))
+}
+
+fn upstream_command(command: &str, pass_env: &[String]) -> Result<Command> {
+    let mut child = Command::new(command);
+    child.env_clear();
+    if let Some(path) = env::var_os("PATH") {
+        child.env("PATH", path);
+    }
+    for key in pass_env {
+        let value = env::var_os(key)
+            .with_context(|| format!("Missing upstream environment variable {key}"))?;
+        child.env(key, value);
+    }
+    Ok(child)
+}
+
+async fn connect_mcp(
+    profile: &Profile,
+    changed: CancellationToken,
+) -> Result<RunningService<RoleClient, UpstreamClient>> {
     let client = UpstreamClient {
         changed: changed.clone(),
     };
@@ -97,16 +177,8 @@ pub async fn connect(
             args,
             pass_env,
         } => {
-            let mut child = Command::new(command);
-            child.args(args).env_clear();
-            if let Some(path) = env::var_os("PATH") {
-                child.env("PATH", path);
-            }
-            for key in pass_env {
-                let value = env::var_os(key)
-                    .with_context(|| format!("Missing upstream environment variable {key}"))?;
-                child.env(key, value);
-            }
+            let mut child = upstream_command(command, pass_env)?;
+            child.args(args);
             let transport =
                 TokioChildProcess::new(child).context("Cannot start upstream command")?;
             timeout(STARTUP_TIMEOUT, client.serve(transport))
@@ -153,6 +225,7 @@ pub async fn connect(
                 .context("Upstream HTTP initialize timed out")?
                 .map_err(|_| anyhow::anyhow!("Upstream HTTP initialize failed"))?
         }
+        UpstreamConfig::CodexAppServer { .. } => unreachable!("Codex uses its own transport"),
     };
 
     // Newer MCP sessions carry change notifications on a subscription.
@@ -181,27 +254,11 @@ pub async fn connect(
             changed.cancel();
         });
     }
-    let tools = timeout(
-        STARTUP_TIMEOUT,
-        read_catalog(service.peer(), &profile.allowlist, &profile.write_allowlist),
-    )
-    .await
-    .context("Upstream tool discovery timed out")??;
-    ensure!(
-        !changed.is_cancelled(),
-        "Upstream tool list changed during discovery"
-    );
-    Ok((
-        service,
-        Catalog {
-            tools: Arc::new(tools),
-            changed,
-        },
-    ))
+    Ok(service)
 }
 
 async fn read_catalog(
-    peer: &Peer<RoleClient>,
+    upstream: &Upstream,
     allowlist: &BTreeSet<String>,
     write_allowlist: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, CatalogTool>> {
@@ -211,7 +268,7 @@ async fn read_catalog(
     let mut params = None;
 
     for _ in 0..MAX_CATALOG_PAGES {
-        let page = peer
+        let page = upstream
             .list_tools(params)
             .await
             .map_err(|_| anyhow::anyhow!("Upstream tools/list failed"))?;

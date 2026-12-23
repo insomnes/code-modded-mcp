@@ -11,7 +11,7 @@ use rmcp::{
         ContentBlock, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
         ServerConfig, Tool, ToolAnnotations,
     },
-    service::{Peer, RequestContext, RoleClient, RoleServer},
+    service::{RequestContext, RoleServer},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -21,13 +21,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::Profile,
     guest::{Execution, Guest, RESULT_BYTES, SCRIPT_BYTES, encode_bounded},
-    upstream::{Access, Catalog},
+    upstream::{Access, Catalog, Upstream},
 };
 
 const MAX_CONCURRENT_SCRIPTS: usize = 4;
 
 pub struct Adapter {
-    upstream: Peer<RoleClient>,
+    upstream: Upstream,
     catalog: Catalog,
     guest: Guest,
     slots: Arc<Semaphore>,
@@ -62,12 +62,7 @@ struct Script {
 }
 
 impl Adapter {
-    pub fn new(
-        upstream: Peer<RoleClient>,
-        catalog: Catalog,
-        guest: Guest,
-        profile: &Profile,
-    ) -> Self {
+    pub fn new(upstream: Upstream, catalog: Catalog, guest: Guest, profile: &Profile) -> Self {
         Self {
             upstream,
             catalog,
@@ -86,7 +81,7 @@ impl Adapter {
         );
         ensure!(
             !self.catalog.changed.is_cancelled(),
-            "Upstream tool list changed. Restart the adapter."
+            "Upstream tool catalog is unavailable. Restart the adapter."
         );
         ensure!(
             args.scope == Access::Read || self.catalog.has_writes(),
@@ -133,7 +128,7 @@ impl Adapter {
         ensure!(request.code.len() <= SCRIPT_BYTES, "Script exceeds 64 KiB");
         ensure!(
             !self.catalog.changed.is_cancelled(),
-            "Upstream tool list changed. Restart the adapter."
+            "Upstream tool catalog is unavailable. Restart the adapter."
         );
         let slot = self
             .slots

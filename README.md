@@ -1,6 +1,6 @@
 # code-modded-mcp
 
-Run synchronous JavaScript over a trusted MCP server. Use one script to call several upstream tools and return the data your MCP client needs. The adapter exposes `code_search` and `code_read` over stdio. A profile can also enable `code_write`. Each adapter process connects to one upstream over stdio or Streamable HTTP.
+Run synchronous JavaScript over a trusted MCP server. Use one script to call several upstream tools and return the data your MCP client needs. The adapter exposes `code_search` and `code_read` over stdio. A profile can also enable `code_write`. Each adapter process connects to one upstream over stdio, Streamable HTTP, or Codex App Server.
 
 ## Install and configure
 
@@ -38,6 +38,28 @@ Start a new Codex session and use `code_search` and `code_read` from `code_mode`
 For an existing Streamable HTTP upstream, point `--profile` at an HTTP profile and forward the bearer token variable if that profile requires one.
 
 Give each upstream its own Codex server entry and adapter profile. Use the adapter as the only connection to that upstream in the Codex profile when its allowlist must apply to every call.
+
+### Reuse Codex-managed OAuth
+
+Start with [examples/codex-app-server.toml](examples/codex-app-server.toml) with an authenticated HTTP MCP registration in Codex. Set `upstream.server` to the registration name and replace the example tool names. The adapter starts an owned Codex App Server and an ephemeral thread with only that configured server enabled. Codex handles credentials and makes the tool calls. The transport supports directly configured HTTP registrations.
+
+Configure the outer Codex session to launch the adapter with that profile.
+
+```toml
+[mcp_servers.upstream_code]
+command = "/path/to/code-modded-mcp"
+args = ["--profile", "/path/to/codex-app-server.toml"]
+env_vars = ["HOME"]
+
+[mcp_servers.upstream_code.tools.code_write]
+approval_mode = "prompt"
+```
+
+Forward any additional variables your Codex login needs through both `env_vars` and `pass_env`. If you use a custom `CODEX_HOME`, pass it in both places. To apply the adapter allowlists to all calls, disable the direct MCP registration in the Codex profile that launches the adapter. The adapter starts its own thread with that registration enabled and preserves its configured tool filters.
+
+A Codex approval for `code_write` covers the script as a whole. Direct App Server calls run without a separate model approval for each operation. Your outer Codex approval policy determines whether it prompts. Grant write access only to exact tool names you authorize for that script.
+
+The Codex transport sends one call at a time through its owned App Server. If the adapter stops waiting for an in-flight call, it terminates that connection. The result of a dispatched write can be unknown. Check the upstream for the effect and restart the adapter before sending further calls.
 
 ## Call the adapter
 

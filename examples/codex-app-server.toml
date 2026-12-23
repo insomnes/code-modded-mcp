@@ -1,0 +1,8 @@
+# Replace the tool names and server with those of your HTTP MCP registration in Codex.
+allowlist = ["list_items", "get_item"]
+write_allowlist = ["update_item"]
+
+[upstream]
+transport = "codex_app_server"
+server = "upstream"
+pass_env = ["HOME"]

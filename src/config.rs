@@ -33,6 +33,12 @@ pub enum UpstreamConfig {
         url: String,
         bearer_token_env: Option<String>,
     },
+    CodexAppServer {
+        server: String,
+        command: Option<String>,
+        #[serde(default)]
+        pass_env: Vec<String>,
+    },
 }
 
 #[derive(Deserialize)]
