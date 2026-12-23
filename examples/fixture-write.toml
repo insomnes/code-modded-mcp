@@ -1,0 +1,8 @@
+# Run from the checkout root. Writes affect only the synthetic fixture process.
+allowlist = ["fixture_state"]
+write_allowlist = ["fixture_write"]
+
+[upstream]
+transport = "stdio"
+command = "python3"
+args = ["tests/fixture.py"]

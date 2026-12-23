@@ -17,7 +17,10 @@ use wasmi::{
     TypedResumableCall,
 };
 
-use crate::{config::MAX_CALLS, upstream::Catalog};
+use crate::{
+    config::MAX_CALLS,
+    upstream::{Access, Catalog},
+};
 
 const MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const SCRIPT_BYTES: usize = 64 * 1024;
@@ -40,6 +43,7 @@ pub struct Execution {
     pub deadline: Instant,
     pub call_timeout: Duration,
     pub runtime: Handle,
+    access: Access,
     remaining_calls: usize,
     limits: StoreLimits,
 }
@@ -48,6 +52,7 @@ impl Execution {
     pub fn new(
         peer: Peer<RoleClient>,
         catalog: Catalog,
+        access: Access,
         cancelled: CancellationToken,
         deadline: Instant,
         call_timeout: Duration,
@@ -55,6 +60,7 @@ impl Execution {
         Self {
             peer,
             catalog,
+            access,
             cancelled,
             deadline,
             call_timeout,
@@ -71,7 +77,7 @@ impl Execution {
     }
 
     fn call(&mut self, request: ToolCall, max_bytes: usize) -> Vec<u8> {
-        if !self.catalog.permits(&request.name) {
+        if !self.catalog.permits(self.access, &request.name) {
             return call_error("tool_denied");
         }
         if self.remaining_calls == 0 {

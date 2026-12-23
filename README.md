@@ -1,6 +1,6 @@
 # code-modded-mcp
 
-Run synchronous JavaScript over a trusted, read-only MCP server. Use one script to call several upstream tools and return the data your MCP client needs. The adapter exposes `code_search` and `code_read` over stdio. Each adapter process connects to one upstream over stdio or Streamable HTTP.
+Run synchronous JavaScript over a trusted MCP server. Use one script to call several upstream tools and return the data your MCP client needs. The adapter exposes `code_search` and `code_read` over stdio. A profile can also enable `code_write`. Each adapter process connects to one upstream over stdio or Streamable HTTP.
 
 ## Install and configure
 
@@ -21,7 +21,7 @@ Configure the MCP client to launch the adapter. For clients that use an `mcpServ
 }
 ```
 
-The profile's `allowlist` contains exact upstream tool names. For stdio, configure `command`, `args`, and `pass_env` under `[upstream]`. The adapter passes `PATH` and the named environment variables to the child. For HTTP, see [examples/streamable-http.toml](examples/streamable-http.toml). Set `bearer_token_env` to the name of an environment variable if the server requires a bearer token. Use HTTPS for remote endpoints.
+The profile's `allowlist` contains exact names of upstream read tools. For stdio, configure `command`, `args`, and `pass_env` under `[upstream]`. The adapter passes `PATH` and the named environment variables to the child. For HTTP, see [examples/streamable-http.toml](examples/streamable-http.toml). Set `bearer_token_env` to the name of an environment variable if the server requires a bearer token. Use HTTPS for remote endpoints.
 
 ## Call the adapter
 
@@ -38,9 +38,25 @@ return { count: readings.length, max: Math.max(...readings) };
 
 `mcp.call(name, arguments)` takes an object as its second argument. Omitting it sends an empty object. A completed tool call returns `{ok, result}`, where `result` carries the upstream MCP tool result. An upstream tool result with `isError: true` sets `ok` to false. A denial, timeout, oversized reply, or transport failure returns `{ok: false, error: {code}}`. A script can keep earlier results and choose its next action after a failed call.
 
+## Opt in to writes
+
+Add a `write_allowlist` with the exact upstream names the client may execute as writes. The adapter advertises `code_write` when the upstream catalog contains at least one of those names. Write access includes tools that declare destructive behavior when the profile explicitly names them.
+
+`code_write` accepts the same `{"code":"..."}` argument as `code_read`. Its scripts can call eligible read tools and tools listed in `write_allowlist`. Use `code_search` with `{"scope":"write"}` to see that set. Each tool name belongs to a single allowlist.
+
+Try a synthetic write with [examples/fixture-write.toml](examples/fixture-write.toml) from the checkout root. This `code_write` script stores a value and reads it back from the fixture.
+
+```javascript
+const saved = mcp.call("fixture_write", { value: 42 });
+if (!saved.ok) return saved.error ?? saved.result;
+return mcp.call("fixture_state", {}).result.structuredContent;
+```
+
+The adapter submits each tool call at most once. Earlier writes can persist when a later call fails, or when the script is cancelled or times out. Check upstream state before retrying a write with an unknown outcome.
+
 ## Permissions and limits
 
-Use upstreams whose behavior and credentials you control. The adapter discovers tools at startup and applies the profile to discovery and every dispatch. A tool that declares `readOnlyHint: false` or `destructiveHint: true` stays unavailable even when allowlisted. Tools with missing hints require an explicit allowlist entry. The upstream controls what each tool does, so restrict its account permissions as well. Catalog change notifications arrive asynchronously. Keep the upstream read-only and restart the adapter after changing its tool catalog.
+Use upstreams whose behavior and credentials you control. The adapter discovers tools at startup and applies the profile to discovery and every dispatch. The default `code_search` scope and `code_read` use eligible tools from `allowlist`. The adapter excludes tools that declare `readOnlyHint: false` or `destructiveHint: true` from that set. Verify that each tool in `allowlist` is read-only when supplying credentials that can write. Restrict upstream account permissions to the intended operations. Catalog change notifications arrive asynchronously. Restart the adapter after changing its tool catalog.
 
 Each script gets a fresh QuickJS guest in Wasmi. The guest has no network, filesystem, environment variables, or live system clock. The JSON bridge dispatches only allowed tools. Promise results are unsupported.
 

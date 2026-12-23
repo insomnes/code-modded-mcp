@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::Profile,
     guest::{Execution, Guest, RESULT_BYTES, SCRIPT_BYTES, encode_bounded},
-    upstream::Catalog,
+    upstream::{Access, Catalog},
 };
 
 const MAX_CONCURRENT_SCRIPTS: usize = 4;
@@ -39,6 +39,7 @@ pub struct Adapter {
 #[serde(default, deny_unknown_fields)]
 struct Search {
     query: String,
+    scope: Access,
     offset: usize,
     limit: usize,
 }
@@ -47,6 +48,7 @@ impl Default for Search {
     fn default() -> Self {
         Self {
             query: String::new(),
+            scope: Access::Read,
             offset: 0,
             limit: 20,
         }
@@ -55,7 +57,7 @@ impl Default for Search {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Read {
+struct Script {
     code: String,
 }
 
@@ -86,11 +88,14 @@ impl Adapter {
             !self.catalog.changed.is_cancelled(),
             "Upstream tool list changed. Restart the adapter."
         );
+        ensure!(
+            args.scope == Access::Read || self.catalog.has_writes(),
+            "No write tools are enabled for this profile"
+        );
         let query = args.query.to_lowercase();
         let matches: Vec<_> = self
             .catalog
-            .tools
-            .values()
+            .visible(args.scope)
             .filter(|tool| {
                 tool.name.to_lowercase().contains(&query)
                     || tool
@@ -118,8 +123,13 @@ impl Adapter {
         Ok(CallToolResult::structured(result))
     }
 
-    async fn read(&self, args: JsonObject, cancelled: CancellationToken) -> Result<CallToolResult> {
-        let request: Read = serde_json::from_value(args.into())?;
+    async fn run_script(
+        &self,
+        access: Access,
+        args: JsonObject,
+        cancelled: CancellationToken,
+    ) -> Result<CallToolResult> {
+        let request: Script = serde_json::from_value(args.into())?;
         ensure!(request.code.len() <= SCRIPT_BYTES, "Script exceeds 64 KiB");
         ensure!(
             !self.catalog.changed.is_cancelled(),
@@ -137,6 +147,7 @@ impl Adapter {
         let execution = Execution::new(
             self.upstream.clone(),
             self.catalog.clone(),
+            access,
             cancelled,
             deadline,
             self.call_timeout,
@@ -156,7 +167,7 @@ impl ServerHandler for Adapter {
             ServerCapabilities::builder().enable_tools().build(),
         )
         .with_instructions(
-            "Find allowed upstream tools with code_search. In code_read, use mcp.call(name, args) and return a JSON value.",
+            "Find allowed upstream tools with code_search. In a script, use mcp.call(name, args) and return a JSON value.",
         )
     }
 
@@ -166,7 +177,13 @@ impl ServerHandler for Adapter {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let readonly = ToolAnnotations::new().read_only(true).destructive(false);
-        Ok(ListToolsResult::with_all_items(vec![
+        let script_schema = Arc::new(as_schema(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code"],
+            "properties": {"code": {"type": "string"}}
+        })));
+        let mut tools = vec![
             Tool::new(
                 "code_search",
                 "Find allowed upstream tools and their input schemas.",
@@ -175,6 +192,7 @@ impl ServerHandler for Adapter {
                     "additionalProperties": false,
                     "properties": {
                         "query": {"type": "string", "description": "Case-insensitive name or description substring"},
+                        "scope": {"type": "string", "enum": ["read", "write"], "default": "read", "description": "List tools available to code_read or code_write"},
                         "offset": {"type": "integer", "minimum": 0, "default": 0},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
                     }
@@ -184,15 +202,21 @@ impl ServerHandler for Adapter {
             Tool::new(
                 "code_read",
                 "Run a synchronous JavaScript function body. Call allowed tools with mcp.call(name, args) and return a JSON value.",
-                as_schema(json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["code"],
-                    "properties": {"code": {"type": "string"}}
-                })),
+                script_schema.clone(),
             )
             .with_annotations(readonly),
-        ]))
+        ];
+        if self.catalog.has_writes() {
+            tools.push(
+                Tool::new(
+                    "code_write",
+                    "Run a synchronous JavaScript function body. Use mcp.call(name, args) with configured read or write tools and return a JSON value. Upstream changes can persist after a failure.",
+                    script_schema,
+                )
+                .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).idempotent(false)),
+            );
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -203,7 +227,10 @@ impl ServerHandler for Adapter {
         let args = request.arguments.unwrap_or_default();
         let result = match request.name.as_ref() {
             "code_search" => self.search(args),
-            "code_read" => self.read(args, context.ct).await,
+            "code_read" => self.run_script(Access::Read, args, context.ct).await,
+            "code_write" if self.catalog.has_writes() => {
+                self.run_script(Access::Write, args, context.ct).await
+            }
             _ => return Err(ErrorData::method_not_found::<CallToolRequestMethod>()),
         };
         let result = result.unwrap_or_else(|error| {
