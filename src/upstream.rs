@@ -17,6 +17,7 @@ use rmcp::{
         },
     },
 };
+use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -26,15 +27,50 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CATALOG_PAGES: usize = 64;
 const MAX_HTTP_FRAME: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Read,
+    Write,
+}
+
+impl Access {
+    fn allows(self, required: Self) -> bool {
+        self == Self::Write || required == Self::Read
+    }
+}
+
 #[derive(Clone)]
 pub struct Catalog {
-    pub tools: Arc<BTreeMap<String, Tool>>,
+    tools: Arc<BTreeMap<String, CatalogTool>>,
     pub changed: CancellationToken,
 }
 
+struct CatalogTool {
+    tool: Tool,
+    access: Access,
+}
+
 impl Catalog {
-    pub fn permits(&self, name: &str) -> bool {
-        !self.changed.is_cancelled() && self.tools.contains_key(name)
+    pub fn permits(&self, access: Access, name: &str) -> bool {
+        !self.changed.is_cancelled()
+            && self
+                .tools
+                .get(name)
+                .is_some_and(|entry| access.allows(entry.access))
+    }
+
+    pub fn visible(&self, access: Access) -> impl Iterator<Item = &Tool> {
+        self.tools
+            .values()
+            .filter(move |entry| access.allows(entry.access))
+            .map(|entry| &entry.tool)
+    }
+
+    pub fn has_writes(&self) -> bool {
+        self.tools
+            .values()
+            .any(|entry| entry.access == Access::Write)
     }
 }
 
@@ -102,9 +138,13 @@ pub async fn connect(
                 ensure!(!token.is_empty(), "The upstream bearer token is empty");
                 config = config.auth_header(token);
             }
-            let http = reqwest::Client::builder()
+            let mut http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(STARTUP_TIMEOUT)
+                .connect_timeout(STARTUP_TIMEOUT);
+            if !profile.write_allowlist.is_empty() {
+                http = http.retry(reqwest::retry::never());
+            }
+            let http = http
                 .build()
                 .context("Cannot build the upstream HTTP client")?;
             let transport = StreamableHttpClientTransport::with_client(http, config);
@@ -143,7 +183,7 @@ pub async fn connect(
     }
     let tools = timeout(
         STARTUP_TIMEOUT,
-        read_catalog(service.peer(), &profile.allowlist),
+        read_catalog(service.peer(), &profile.allowlist, &profile.write_allowlist),
     )
     .await
     .context("Upstream tool discovery timed out")??;
@@ -163,7 +203,8 @@ pub async fn connect(
 async fn read_catalog(
     peer: &Peer<RoleClient>,
     allowlist: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Tool>> {
+    write_allowlist: &BTreeSet<String>,
+) -> Result<BTreeMap<String, CatalogTool>> {
     let mut tools = BTreeMap::new();
     let mut seen_names = BTreeSet::new();
     let mut seen_cursors = BTreeSet::new();
@@ -175,18 +216,22 @@ async fn read_catalog(
             .await
             .map_err(|_| anyhow::anyhow!("Upstream tools/list failed"))?;
         for tool in page.tools {
-            if !allowlist.contains(tool.name.as_ref()) {
+            let access = if write_allowlist.contains(tool.name.as_ref()) {
+                Access::Write
+            } else if allowlist.contains(tool.name.as_ref()) {
+                Access::Read
+            } else {
                 continue;
-            }
+            };
             ensure!(
                 seen_names.insert(tool.name.to_string()),
                 "Duplicate allowlisted upstream tool name"
             );
-            let forbidden = tool.annotations.as_ref().is_some_and(|a| {
+            let declares_write = tool.annotations.as_ref().is_some_and(|a| {
                 a.read_only_hint == Some(false) || a.destructive_hint == Some(true)
             });
-            if !forbidden {
-                tools.insert(tool.name.to_string(), tool);
+            if access == Access::Write || !declares_write {
+                tools.insert(tool.name.to_string(), CatalogTool { tool, access });
             }
         }
 

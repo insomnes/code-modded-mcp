@@ -11,7 +11,10 @@ pub const MAX_OVERALL_MS: u64 = 30_000;
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub upstream: UpstreamConfig,
+    #[serde(default)]
     pub allowlist: BTreeSet<String>,
+    #[serde(default)]
+    pub write_allowlist: BTreeSet<String>,
     #[serde(default)]
     limits: Limits,
 }
@@ -57,8 +60,20 @@ impl Profile {
             anyhow::anyhow!("Invalid profile at byte range {:?}", error.span())
         })?;
         ensure!(
-            !profile.allowlist.is_empty() && profile.allowlist.iter().all(|s| !s.trim().is_empty()),
-            "The profile must contain exact upstream tool names in allowlist"
+            !profile.allowlist.is_empty() || !profile.write_allowlist.is_empty(),
+            "The profile must contain exact upstream tool names in allowlist or write_allowlist"
+        );
+        ensure!(
+            profile
+                .allowlist
+                .iter()
+                .chain(&profile.write_allowlist)
+                .all(|name| !name.trim().is_empty()),
+            "Tool names in allowlist and write_allowlist must be nonempty"
+        );
+        ensure!(
+            profile.allowlist.is_disjoint(&profile.write_allowlist),
+            "A tool name can appear in only one of allowlist and write_allowlist"
         );
         ensure!(
             (1..=MAX_CALL_MS).contains(&profile.limits.call_timeout_ms),

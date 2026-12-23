@@ -83,18 +83,18 @@ class Mcp:
     def tool(self, name, arguments):
         return self.request("tools/call", {"name": name, "arguments": arguments})
 
-    def evaluate(self, script):
-        return self.tool("code_read", {"code": script})
+    def evaluate(self, script, tool="code_read"):
+        return self.tool(tool, {"code": script})
 
-    def value(self, script):
-        result = self.evaluate(script)
+    def value(self, script, tool="code_read"):
+        result = self.evaluate(script, tool)
         if result.get("isError"):
             raise AssertionError(result)
         return result["structuredContent"]["value"]
 
 
 class PublicBoundary(unittest.TestCase):
-    def configure(self, transport, call_ms=1500, script_ms=3500, extra_names=()):
+    def configure(self, transport, call_ms=1500, script_ms=3500, extra_names=(), write_names=()):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.ledger = work / "requests.jsonl"
         env = dict(os.environ, FIXTURE_BEARER="synthetic-test-token")
@@ -112,8 +112,10 @@ class PublicBoundary(unittest.TestCase):
         names = ["fixture_echo", "fixture_error", "fixture_wait", "fixture_large",
                  "fixture_write", "fixture_destructive", "fixture_missing", *extra_names]
         profile = work / "profile.toml"
+        names = [name for name in names if name not in write_names]
+        writes = f"write_allowlist = {json.dumps(write_names)}\n" if write_names else ""
         profile.write_text(
-            f"allowlist = {json.dumps(names)}\n[upstream]\n{options}"
+            f"allowlist = {json.dumps(names)}\n{writes}[upstream]\n{options}"
             f"[limits]\ncall_timeout_ms = {call_ms}\nscript_timeout_ms = {script_ms}\n",
             encoding="utf-8",
         )
@@ -140,6 +142,11 @@ class PublicBoundary(unittest.TestCase):
         mcp = self.adapter
         names = [tool["name"] for tool in mcp.request("tools/list", {})["tools"]]
         self.assertEqual(names, ["code_search", "code_read"])
+        hidden = mcp.request_id("tools/call", {"name": "code_write", "arguments": {
+            "code": 'return mcp.call("fixture_write", {value: 1});',
+        }})
+        self.assertEqual(mcp.response(hidden)["error"]["code"], -32601)
+        self.assertTrue(mcp.tool("code_search", {"scope": "write"})["isError"])
         search = mcp.tool("code_search", {"query": "FIXTURE", "limit": 2})["structuredContent"]
         self.assertEqual(search["total"], 4)
         self.assertEqual(search["nextOffset"], 2)
@@ -198,6 +205,87 @@ class PublicBoundary(unittest.TestCase):
 
     def test_streamable_http_public_boundary(self):
         self.check_transport("streamable_http")
+
+    def check_write_transport(self, transport):
+        writes = ["fixture_write", "fixture_destructive", "fixture_unmarked_write",
+                  "fixture_write_timeout"]
+        self.configure(transport, extra_names=["fixture_state"], write_names=writes)
+        mcp = self.adapter
+        tools = mcp.request("tools/list", {})["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["code_search", "code_read", "code_write"])
+        self.assertFalse(tools[2]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools[2]["annotations"]["destructiveHint"])
+        self.assertFalse(tools[2]["annotations"]["idempotentHint"])
+
+        read_tools = {tool["name"] for tool in
+                      mcp.tool("code_search", {})["structuredContent"]["tools"]}
+        write_tools = {tool["name"] for tool in
+                       mcp.tool("code_search", {"scope": "write"})["structuredContent"]["tools"]}
+        self.assertTrue(read_tools.isdisjoint(writes))
+        self.assertIn("fixture_state", read_tools)
+        self.assertEqual(write_tools, read_tools | set(writes))
+
+        self.assertEqual(
+            mcp.value(f"return {json.dumps(writes)}.map(name => mcp.call(name, {{value: 9}}).error.code);"),
+            ["tool_denied"] * len(writes),
+        )
+        self.assertEqual(mcp.value("""
+            return ["FIXTURE_WRITE", "fixture_unlisted"].map(name => mcp.call(name, {}).error.code);
+        """, "code_write"), ["tool_denied", "tool_denied"])
+        self.assertEqual(self.entries(), [])
+
+        read_state = 'return mcp.call("fixture_state", {}).result.structuredContent.value;'
+        self.assertEqual(mcp.value("""
+            const saved = mcp.call("fixture_write", {value: 7});
+            const failed = mcp.call("fixture_error", {});
+            const state = mcp.call("fixture_state", {});
+            return [saved.ok, failed.ok, state.result.structuredContent.value];
+        """, "code_write"), [True, False, 7])
+        self.assertEqual(mcp.value(read_state), 7)
+
+        self.assertTrue(mcp.value('return mcp.call("fixture_unmarked_write", {value: 8}).ok;', "code_write"))
+        self.assertEqual(mcp.value(read_state), 8)
+        self.assertTrue(mcp.value('return mcp.call("fixture_destructive", {}).ok;', "code_write"))
+        self.assertIsNone(mcp.value(read_state))
+
+        self.assertEqual(mcp.value("""
+            return mcp.call("fixture_write_timeout", {value: 9}).error.code;
+        """, "code_write"), "call_timeout")
+        self.assertEqual(mcp.value(read_state), 9)
+        self.assertEqual([entry["name"] for entry in self.entries() if entry["event"] == "call"], [
+            "fixture_write", "fixture_error", "fixture_state", "fixture_state",
+            "fixture_unmarked_write", "fixture_state", "fixture_destructive", "fixture_state",
+            "fixture_write_timeout", "fixture_state",
+        ])
+
+    def test_stdio_write_boundary(self):
+        self.check_write_transport("stdio")
+
+    def test_streamable_http_write_boundary(self):
+        self.check_write_transport("streamable_http")
+
+    def test_undiscovered_write_tool_keeps_write_disabled(self):
+        self.configure("stdio", write_names=["fixture_missing"])
+        mcp = self.adapter
+        self.assertEqual([t["name"] for t in mcp.request("tools/list", {})["tools"]],
+                         ["code_search", "code_read"])
+        self.assertTrue(mcp.tool("code_search", {"scope": "write"})["isError"])
+        self.assertEqual(self.entries(), [])
+
+    def test_overlapping_allowlists_fail(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        profile = work / "profile.toml"
+        profile.write_text(
+            'allowlist = ["fixture_unmarked_write"]\n'
+            'write_allowlist = ["fixture_unmarked_write"]\n'
+            '[upstream]\ntransport = "stdio"\ncommand = "/unused"\n',
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [str(BINARY), "--profile", str(profile)], capture_output=True, text=True, timeout=5,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("A tool name can appear in only one", result.stderr)
 
     def test_guest_limits(self):
         self.configure("stdio", script_ms=6500)
