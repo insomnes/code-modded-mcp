@@ -17,7 +17,7 @@ class CodexUpstream(unittest.TestCase):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.profile = directory / "profile.toml"
         self.ledger = directory / "ledger.jsonl"
-        self.env = dict(os.environ, CODEX_FIXTURE_LEDGER=str(self.ledger))
+        self.env = dict(os.environ, CODEX_FIXTURE_LEDGER=str(self.ledger), CODEX_FIXTURE_FAILURE="")
 
     def configure(self, server="fixture"):
         self.profile.write_text(
@@ -25,7 +25,7 @@ class CodexUpstream(unittest.TestCase):
             'write_allowlist = ["fixture_write", "fixture_write_timeout", "fixture_write_with_prompt"]\n'
             '[upstream]\ntransport = "codex_app_server"\n'
             f'server = {json.dumps(server)}\ncommand = {json.dumps(str(CODEX))}\n'
-            'pass_env = ["CODEX_FIXTURE_LEDGER"]\n'
+            'pass_env = ["CODEX_FIXTURE_LEDGER", "CODEX_FIXTURE_FAILURE"]\n'
             '[limits]\ncall_timeout_ms = 800\nscript_timeout_ms = 3500\n',
             encoding="utf-8",
         )
@@ -122,3 +122,12 @@ class CodexUpstream(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires a registered HTTP MCP server", result.stderr)
         self.assertEqual(self.entries("thread"), [])
+
+    def test_codex_rejects_a_failed_tool_catalog(self):
+        self.env["CODEX_FIXTURE_FAILURE"] = "discovery"
+        result = subprocess.run(self.configure(), env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Codex MCP tool discovery failed", result.stderr)
+        self.assertNotIn("private fixture diagnostic", result.stderr)
+        self.assertEqual(self.entries("call"), [])

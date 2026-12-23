@@ -41,7 +41,7 @@ Give each upstream its own Codex server entry and adapter profile. Use the adapt
 
 ### Reuse Codex-managed OAuth
 
-Start with [examples/codex-app-server.toml](examples/codex-app-server.toml) with an authenticated HTTP MCP registration in Codex. Set `upstream.server` to the registration name and replace the example tool names. The adapter starts an owned Codex App Server and an ephemeral thread with only that configured server enabled. Codex handles credentials and makes the tool calls. The transport supports directly configured HTTP registrations.
+Start with [examples/codex-app-server.toml](examples/codex-app-server.toml) with an authenticated HTTP MCP registration in Codex. Set `upstream.server` to the registration name and replace the example tool names. The adapter starts an owned Codex App Server and an ephemeral thread with only that configured server enabled. Codex handles credentials and makes the tool calls. The transport supports directly configured HTTP registrations. The bridge was tested with Codex CLI 0.180.0 and requires thread-scoped MCP discovery and direct tool calls in App Server.
 
 Configure the outer Codex session to launch the adapter with that profile.
 

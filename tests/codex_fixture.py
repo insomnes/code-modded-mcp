@@ -66,6 +66,9 @@ def main():
                 "tools": tools,
                 "serverCapabilities": {"tools": {"listChanged": True}},
             }]}
+            if os.environ.get("CODEX_FIXTURE_FAILURE") == "discovery":
+                result["data"][0]["tools"] = {}
+                result["data"][0]["toolsError"] = "private fixture diagnostic"
         elif method == "mcpServer/tool/call":
             assert params["server"] == "fixture"
             assert params["threadId"] == "fixture-thread"

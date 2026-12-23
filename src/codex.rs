@@ -107,6 +107,7 @@ struct StatusPage {
 struct ServerStatus {
     name: String,
     tools: BTreeMap<String, Tool>,
+    tools_error: Option<IgnoredAny>,
     server_capabilities: Option<ServerCapabilities>,
 }
 
@@ -218,8 +219,12 @@ impl AppServer {
             "Codex returned a different MCP server"
         );
         ensure!(
+            status.tools_error.is_none(),
+            "Codex MCP tool discovery failed"
+        );
+        ensure!(
             status.server_capabilities.is_some(),
-            "Codex MCP server failed to initialize"
+            "Codex MCP server failed to initialize or this App Server omits capability status"
         );
         Ok(status)
     }
