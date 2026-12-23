@@ -23,6 +23,20 @@ Configure the MCP client to launch the adapter. For clients that use an `mcpServ
 
 The profile's `allowlist` contains exact upstream tool names. For stdio, configure `command`, `args`, and `pass_env` under `[upstream]`. The adapter passes `PATH` and the named environment variables to the child. For HTTP, see [examples/streamable-http.toml](examples/streamable-http.toml). Set `bearer_token_env` to the name of an environment variable if the server requires a bearer token. Use HTTPS for remote endpoints.
 
+### Codex
+
+Add a server entry to your [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-configtoml).
+
+```toml
+[mcp_servers.code_mode]
+command = "/path/to/code-modded-mcp"
+args = ["--profile", "/path/to/profile.toml"]
+```
+
+Start a new Codex session and use `code_search` and `code_read` from `code_mode`. For an existing Streamable HTTP upstream, point `--profile` at an HTTP profile and forward the bearer token variable if that profile requires one.
+
+Give each upstream its own Codex server entry and adapter profile. Use the adapter as the only connection to that upstream in the Codex profile when its allowlist must apply to every call.
+
 ## Call the adapter
 
 Call `code_search` with `{"query":"fixture_echo"}` to find matching tools and input schemas. Omit `query` to browse all allowed tools. Use the returned `nextOffset` with `offset` to read another page. The `limit` defaults to 20 and accepts values from 1 to 50.
