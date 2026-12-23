@@ -1,0 +1,81 @@
+use std::{collections::BTreeSet, path::Path, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+pub const MAX_CALLS: usize = 8;
+pub const MAX_CALL_MS: u64 = 10_000;
+pub const MAX_OVERALL_MS: u64 = 30_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub upstream: UpstreamConfig,
+    pub allowlist: BTreeSet<String>,
+    #[serde(default)]
+    limits: Limits,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpstreamConfig {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        pass_env: Vec<String>,
+    },
+    StreamableHttp {
+        url: String,
+        bearer_token_env: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Limits {
+    call_timeout_ms: u64,
+    script_timeout_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            call_timeout_ms: MAX_CALL_MS,
+            script_timeout_ms: MAX_OVERALL_MS,
+        }
+    }
+}
+
+impl Profile {
+    pub fn load(path: &Path) -> Result<Self> {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read profile {}", path.display()))?;
+        let profile: Self = toml::from_str(&source).map_err(|error| {
+            // TOML diagnostics may quote values from local configuration files.
+            anyhow::anyhow!("Invalid profile at byte range {:?}", error.span())
+        })?;
+        ensure!(
+            !profile.allowlist.is_empty() && profile.allowlist.iter().all(|s| !s.trim().is_empty()),
+            "The profile must contain exact upstream tool names in allowlist"
+        );
+        ensure!(
+            (1..=MAX_CALL_MS).contains(&profile.limits.call_timeout_ms),
+            "call_timeout_ms must be between 1 and {MAX_CALL_MS}"
+        );
+        ensure!(
+            (1..=MAX_OVERALL_MS).contains(&profile.limits.script_timeout_ms),
+            "script_timeout_ms must be between 1 and {MAX_OVERALL_MS}"
+        );
+        Ok(profile)
+    }
+
+    pub fn call_timeout(&self) -> Duration {
+        Duration::from_millis(self.limits.call_timeout_ms)
+    }
+
+    pub fn script_timeout(&self) -> Duration {
+        Duration::from_millis(self.limits.script_timeout_ms)
+    }
+}

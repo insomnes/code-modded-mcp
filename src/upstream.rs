@@ -1,0 +1,178 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rmcp::{
+    ClientHandler, ServiceExt,
+    model::{PaginatedRequestParams, Tool},
+    service::{NotificationContext, Peer, RoleClient, RunningService},
+    transport::{
+        TokioChildProcess,
+        streamable_http_client::{
+            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+        },
+    },
+};
+use tokio::{process::Command, time::timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{Profile, UpstreamConfig};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CATALOG_PAGES: usize = 64;
+const MAX_HTTP_FRAME: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Catalog {
+    pub tools: Arc<BTreeMap<String, Tool>>,
+    pub changed: CancellationToken,
+}
+
+impl Catalog {
+    pub fn permits(&self, name: &str) -> bool {
+        !self.changed.is_cancelled() && self.tools.contains_key(name)
+    }
+}
+
+pub struct UpstreamClient {
+    changed: CancellationToken,
+}
+
+impl ClientHandler for UpstreamClient {
+    async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
+        self.changed.cancel();
+    }
+}
+
+pub async fn connect(
+    profile: &Profile,
+) -> Result<(RunningService<RoleClient, UpstreamClient>, Catalog)> {
+    let changed = CancellationToken::new();
+    let client = UpstreamClient {
+        changed: changed.clone(),
+    };
+    let service = match &profile.upstream {
+        UpstreamConfig::Stdio {
+            command,
+            args,
+            pass_env,
+        } => {
+            let mut child = Command::new(command);
+            child.args(args).env_clear();
+            if let Some(path) = env::var_os("PATH") {
+                child.env("PATH", path);
+            }
+            for key in pass_env {
+                let value = env::var_os(key)
+                    .with_context(|| format!("Missing upstream environment variable {key}"))?;
+                child.env(key, value);
+            }
+            let transport =
+                TokioChildProcess::new(child).context("Cannot start upstream command")?;
+            timeout(STARTUP_TIMEOUT, client.serve(transport))
+                .await
+                .context("Upstream stdio initialize timed out")?
+                .map_err(|_| anyhow::anyhow!("Upstream stdio initialize failed"))?
+        }
+        UpstreamConfig::StreamableHttp {
+            url,
+            bearer_token_env,
+        } => {
+            let uri =
+                reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid upstream URL"))?;
+            ensure!(
+                matches!(uri.scheme(), "http" | "https")
+                    && uri.host().is_some()
+                    && uri.username().is_empty()
+                    && uri.password().is_none()
+                    && uri.fragment().is_none(),
+                "The upstream URL must use HTTP(S) without user information or a fragment"
+            );
+            let mut config = StreamableHttpClientTransportConfig::with_uri(uri.as_str())
+                .max_sse_event_size(MAX_HTTP_FRAME)
+                .max_json_response_size(MAX_HTTP_FRAME)
+                .reinit_on_expired_session(false);
+            if let Some(key) = bearer_token_env {
+                let token = env::var(key)
+                    .with_context(|| format!("Missing or invalid bearer token variable {key}"))?;
+                ensure!(!token.is_empty(), "The upstream bearer token is empty");
+                config = config.auth_header(token);
+            }
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(STARTUP_TIMEOUT)
+                .build()
+                .context("Cannot build the upstream HTTP client")?;
+            let transport = StreamableHttpClientTransport::with_client(http, config);
+            timeout(STARTUP_TIMEOUT, client.serve(transport))
+                .await
+                .context("Upstream HTTP initialize timed out")?
+                .map_err(|_| anyhow::anyhow!("Upstream HTTP initialize failed"))?
+        }
+    };
+
+    let tools = timeout(
+        STARTUP_TIMEOUT,
+        read_catalog(service.peer(), &profile.allowlist),
+    )
+    .await
+    .context("Upstream tool discovery timed out")??;
+    ensure!(
+        !changed.is_cancelled(),
+        "Upstream tool list changed during discovery"
+    );
+    Ok((
+        service,
+        Catalog {
+            tools: Arc::new(tools),
+            changed,
+        },
+    ))
+}
+
+async fn read_catalog(
+    peer: &Peer<RoleClient>,
+    allowlist: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Tool>> {
+    let mut tools = BTreeMap::new();
+    let mut seen_names = BTreeSet::new();
+    let mut seen_cursors = BTreeSet::new();
+    let mut params = None;
+
+    for _ in 0..MAX_CATALOG_PAGES {
+        let page = peer
+            .list_tools(params)
+            .await
+            .map_err(|_| anyhow::anyhow!("Upstream tools/list failed"))?;
+        for tool in page.tools {
+            if !allowlist.contains(tool.name.as_ref()) {
+                continue;
+            }
+            ensure!(
+                seen_names.insert(tool.name.to_string()),
+                "Duplicate allowlisted upstream tool name"
+            );
+            let forbidden = tool.annotations.as_ref().is_some_and(|a| {
+                a.read_only_hint == Some(false) || a.destructive_hint == Some(true)
+            });
+            if !forbidden {
+                tools.insert(tool.name.to_string(), tool);
+            }
+        }
+
+        let Some(cursor) = page.next_cursor else {
+            return Ok(tools);
+        };
+        ensure!(
+            seen_cursors.insert(cursor.clone()),
+            "Repeated upstream tools/list cursor"
+        );
+        params = Some(PaginatedRequestParams::default().with_cursor(Some(cursor)));
+    }
+
+    bail!("Upstream tools/list exceeded {MAX_CATALOG_PAGES} pages")
+}
