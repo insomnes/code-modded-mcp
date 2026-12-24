@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -34,6 +38,7 @@ pub enum UpstreamConfig {
     StreamableHttp {
         url: String,
         bearer_token_env: Option<String>,
+        oauth: Option<OAuthConfig>,
     },
     CodexAppServer {
         server: String,
@@ -41,6 +46,16 @@ pub enum UpstreamConfig {
         #[serde(default)]
         pass_env: Vec<String>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthConfig {
+    pub issuer: String,
+    pub credentials_file: PathBuf,
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub accept_single_resource_array: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +106,32 @@ impl Profile {
             (1..=MAX_OVERALL_MS).contains(&profile.limits.script_timeout_ms),
             "script_timeout_ms must be between 1 and {MAX_OVERALL_MS}"
         );
+        if let UpstreamConfig::StreamableHttp {
+            bearer_token_env,
+            oauth: Some(oauth),
+            ..
+        } = &profile.upstream
+        {
+            ensure!(
+                bearer_token_env.is_none(),
+                "Configure either bearer_token_env or OAuth"
+            );
+            ensure!(
+                oauth.credentials_file.is_absolute()
+                    && oauth.credentials_file.file_name().is_some(),
+                "OAuth credentials_file must be an absolute file path"
+            );
+            ensure!(
+                !oauth.scopes.is_empty()
+                    && oauth.scopes.iter().all(|scope| {
+                        !scope.is_empty()
+                            && scope
+                                .bytes()
+                                .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+                    }),
+                "OAuth requires explicit nonempty scopes"
+            );
+        }
         Ok(profile)
     }
 

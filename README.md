@@ -39,6 +39,37 @@ For an existing Streamable HTTP upstream, point `--profile` at an HTTP profile a
 
 Give each upstream its own Codex server entry and adapter profile. Use the adapter as the only connection to that upstream in the Codex profile when its allowlist must apply to every call.
 
+### Connect directly with OAuth
+
+Use a Streamable HTTP profile with an `[upstream.oauth]` table. The server must support public dynamic client registration with PKCE. The resource, issuer, and authorization endpoints must use the same HTTPS origin and URLs free of user information, queries, and fragments. Use the exact issuer string from authorization-server metadata.
+
+```toml
+lazy_upstream = true
+allowlist = ["get_merge_request"]
+
+[upstream]
+transport = "streamable_http"
+url = "https://gitlab.example.com/api/v4/mcp"
+
+[upstream.oauth]
+issuer = "https://gitlab.example.com"
+scopes = ["mcp"]
+credentials_file = "/path/to/private-directory/gitlab-oauth.json"
+accept_single_resource_array = true
+```
+
+Enable `accept_single_resource_array` for servers that return `resource` as a JSON array. The adapter accepts exactly one entry, which must equal the configured MCP URL. The adapter also checks the issuer against both discovery documents. Omit the option for servers that return a string.
+
+Create the credential directory outside the checkout with mode `0700` and set the absolute file path in the profile. Run the login command.
+
+```fish
+code-modded-mcp login --profile /path/to/profile.toml
+```
+
+Open the printed URL in a browser on the same machine and complete consent. The login command listens on a loopback port for the callback and writes credentials to the configured private file. Give each resource or scope set its own credential file. Before dispatch, the adapter refreshes expiring tokens when the provider supplies expiry information and a refresh token. Run login again if the provider revokes authorization, then restart sessions that used the previous login.
+
+Point your Codex server entry at this profile. OAuth and `bearer_token_env` are separate authentication modes. The OAuth transport connects directly, using public DNS answers or an explicitly configured private IP address with a matching certificate. For a private certificate authority, use the system trust store or set `SSL_CERT_FILE` to a trusted PEM bundle for the login and adapter processes.
+
 ### Reuse Codex-managed OAuth
 
 Start with [examples/codex-app-server.toml](examples/codex-app-server.toml) with an authenticated HTTP MCP registration in Codex. Set `upstream.server` to the registration name and replace the example tool names. The adapter starts an owned Codex App Server and an ephemeral thread with only that configured server enabled. Codex handles credentials and makes the tool calls. The transport supports directly configured HTTP registrations. The bridge was tested with Codex CLI 0.180.0 and requires thread-scoped MCP discovery and direct tool calls in App Server.

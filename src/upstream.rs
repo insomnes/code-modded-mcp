@@ -18,7 +18,8 @@ use rmcp::{
     transport::{
         TokioChildProcess, Transport,
         streamable_http_client::{
-            StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+            StreamableHttpClient, StreamableHttpClientTransport,
+            StreamableHttpClientTransportConfig,
         },
     },
 };
@@ -29,6 +30,7 @@ use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 use crate::{
     codex::CodexAppServer,
     config::{Profile, UpstreamConfig},
+    oauth,
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -200,6 +202,7 @@ async fn connect_mcp(
         UpstreamConfig::StreamableHttp {
             url,
             bearer_token_env,
+            oauth: oauth_config,
         } => {
             let uri =
                 reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid upstream URL"))?;
@@ -215,26 +218,30 @@ async fn connect_mcp(
                 .max_sse_event_size(MAX_HTTP_FRAME)
                 .max_json_response_size(MAX_HTTP_FRAME)
                 .reinit_on_expired_session(false);
-            if let Some(key) = bearer_token_env {
-                let token = env::var(key)
-                    .with_context(|| format!("Missing or invalid bearer token variable {key}"))?;
-                ensure!(!token.is_empty(), "The upstream bearer token is empty");
-                config = config.auth_header(token);
+            if let Some(settings) = oauth_config {
+                let http = timeout(STARTUP_TIMEOUT, oauth::connect(url, settings))
+                    .await
+                    .context("Upstream OAuth initialization timed out")??;
+                serve_http(client, http, config).await?
+            } else {
+                if let Some(key) = bearer_token_env {
+                    let token = env::var(key).with_context(|| {
+                        format!("Missing or invalid bearer token variable {key}")
+                    })?;
+                    ensure!(!token.is_empty(), "The upstream bearer token is empty");
+                    config = config.auth_header(token);
+                }
+                let mut http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(STARTUP_TIMEOUT);
+                if !profile.write_allowlist.is_empty() {
+                    http = http.retry(reqwest::retry::never());
+                }
+                let http = http
+                    .build()
+                    .context("Cannot build the upstream HTTP client")?;
+                serve_http(client, http, config).await?
             }
-            let mut http = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(STARTUP_TIMEOUT);
-            if !profile.write_allowlist.is_empty() {
-                http = http.retry(reqwest::retry::never());
-            }
-            let http = http
-                .build()
-                .context("Cannot build the upstream HTTP client")?;
-            let transport = StreamableHttpClientTransport::with_client(http, config);
-            timeout(STARTUP_TIMEOUT, client.serve(transport))
-                .await
-                .context("Upstream HTTP initialize timed out")?
-                .map_err(|_| anyhow::anyhow!("Upstream HTTP initialize failed"))?
         }
         UpstreamConfig::CodexAppServer { .. } => unreachable!("Codex uses its own transport"),
     };
@@ -266,6 +273,18 @@ async fn connect_mcp(
         });
     }
     Ok(service)
+}
+
+async fn serve_http(
+    client: UpstreamClient,
+    http: impl StreamableHttpClient,
+    config: StreamableHttpClientTransportConfig,
+) -> Result<RunningService<RoleClient, UpstreamClient>> {
+    let transport = StreamableHttpClientTransport::with_client(http, config);
+    timeout(STARTUP_TIMEOUT, client.serve(transport))
+        .await
+        .context("Upstream HTTP initialize timed out")?
+        .map_err(|_| anyhow::anyhow!("Upstream HTTP initialize failed"))
 }
 
 struct StdioTransport {

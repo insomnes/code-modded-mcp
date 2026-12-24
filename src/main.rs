@@ -1,16 +1,21 @@
 mod codex;
 mod config;
 mod guest;
+mod oauth;
 mod server;
 mod upstream;
 
 use std::{env, path::Path};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rmcp::{ServiceExt, transport::stdio};
 use tokio_util::task::TaskTracker;
 
-use crate::{config::Profile, guest::Guest, server::Adapter};
+use crate::{
+    config::{Profile, UpstreamConfig},
+    guest::Guest,
+    server::Adapter,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -21,13 +26,25 @@ async fn main() -> Result<()> {
     }
     if args.as_slice() == ["--help"] {
         println!("Usage: code-modded-mcp --profile <profile.toml>");
+        println!("       code-modded-mcp login --profile <profile.toml>");
         return Ok(());
     }
-    ensure!(
-        args.len() == 2 && args[0] == "--profile",
-        "Use code-modded-mcp --profile <profile.toml>"
-    );
-    let profile = Profile::load(Path::new(&args[1]))?;
+    let profile = match args.as_slice() {
+        [flag, path] if flag == "--profile" => Profile::load(Path::new(path))?,
+        [command, flag, path] if command == "login" && flag == "--profile" => {
+            let profile = Profile::load(Path::new(path))?;
+            let UpstreamConfig::StreamableHttp {
+                url,
+                oauth: Some(config),
+                ..
+            } = profile.upstream
+            else {
+                anyhow::bail!("login requires an OAuth-enabled Streamable HTTP profile");
+            };
+            return oauth::login(&url, &config).await;
+        }
+        _ => anyhow::bail!("Use code-modded-mcp --help"),
+    };
     let guest = Guest::compile()?;
     let children = TaskTracker::new();
     let result = async {
