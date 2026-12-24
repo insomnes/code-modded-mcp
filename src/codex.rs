@@ -10,10 +10,9 @@ use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    runtime::Handle,
     sync::Mutex,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 
 const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -27,6 +26,7 @@ pub struct CodexAppServer {
 
 struct AppServer {
     child: Option<Child>,
+    children: TaskTrackerToken,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     request_id: u64,
@@ -36,13 +36,10 @@ struct AppServer {
 impl Drop for AppServer {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            // Kill before returning. Reap while the adapter's runtime stays active.
             let _ = child.start_kill();
-            if let Ok(runtime) = Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
+            self.children.task_tracker().spawn(async move {
+                let _ = child.wait().await;
+            });
         }
         self.changed.cancel();
     }
@@ -112,7 +109,11 @@ struct ServerStatus {
 }
 
 impl AppServer {
-    fn spawn(mut command: Command, changed: CancellationToken) -> Result<Self> {
+    fn spawn(
+        mut command: Command,
+        changed: CancellationToken,
+        children: TaskTrackerToken,
+    ) -> Result<Self> {
         let mut child = command
             .args([
                 "app-server",
@@ -138,6 +139,7 @@ impl AppServer {
             .context("Missing Codex App Server stdout")?;
         Ok(Self {
             child: Some(child),
+            children,
             stdin,
             stdout: BufReader::new(stdout),
             request_id: 0,
@@ -235,8 +237,9 @@ impl CodexAppServer {
         command: Command,
         server: &str,
         changed: CancellationToken,
+        children: TaskTrackerToken,
     ) -> Result<Self> {
-        let mut child = AppServer::spawn(command, changed)?;
+        let mut child = AppServer::spawn(command, changed, children)?;
         child
             .rpc::<IgnoredAny>(
                 "initialize",

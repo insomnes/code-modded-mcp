@@ -33,7 +33,7 @@ command = "/path/to/code-modded-mcp"
 args = ["--profile", "/path/to/profile.toml"]
 ```
 
-Start a new Codex session and use `code_search` and `code_read` from `code_mode`. Codex also exposes [`code_write`](#opt-in-to-writes) when the adapter discovers a tool in the profile’s write allowlist.
+Start a new Codex session and use `code_search` and `code_read` from `code_mode`. A profile can also expose [`code_write`](#opt-in-to-writes).
 
 For an existing Streamable HTTP upstream, point `--profile` at an HTTP profile and forward the bearer token variable if that profile requires one.
 
@@ -61,6 +61,16 @@ A Codex approval for `code_write` covers the script as a whole. Direct App Serve
 
 The Codex transport sends one call at a time through its owned App Server. If the adapter stops waiting for an in-flight call, it terminates that connection. The result of a dispatched write can be unknown. Check the upstream for the effect and restart the adapter before sending further calls.
 
+### Defer the upstream connection
+
+Set `lazy_upstream = true` at the top level of the profile, before `[upstream]`. The adapter serves MCP initialization and `tools/list` locally. The first `code_search`, `code_read`, or `code_write` call connects to the upstream and discovers its tools. Concurrent first calls share initialization. Later calls reuse the initialized session.
+
+Lazy mode advertises `code_write` when `write_allowlist` contains at least one name. At call time, `code_write` returns an error if the upstream catalog contains none of those names. The adapter checks each script tool call against the discovered catalog and the applicable allowlist. The client's approval policy for `code_write` still applies.
+
+If initialization fails, the call returns an error and a later call can try to connect again. The first call includes upstream initialization time before the script deadline starts.
+
+The default, `lazy_upstream = false`, connects and discovers tools at startup. It advertises `code_write` only when the upstream catalog contains a name from `write_allowlist`.
+
 ## Call the adapter
 
 Call `code_search` with `{"query":"fixture_echo"}` to find matching tools and input schemas. Omit `query` to browse all allowed tools. Use the returned `nextOffset` with `offset` to read another page. The `limit` defaults to 20 and accepts values from 1 to 50.
@@ -78,7 +88,7 @@ return { count: readings.length, max: Math.max(...readings) };
 
 ## Opt in to writes
 
-Add a `write_allowlist` with the exact upstream names the client may execute as writes. The adapter advertises `code_write` when the upstream catalog contains at least one of those names. Write access includes tools that declare destructive behavior when the profile explicitly names them.
+Add a `write_allowlist` with the exact upstream names the client may execute as writes. Write access includes tools that declare destructive behavior when the profile explicitly names them. Tool advertisement depends on the [connection mode](#defer-the-upstream-connection).
 
 `code_write` accepts the same `{"code":"..."}` argument as `code_read`. Its scripts can call eligible read tools and tools listed in `write_allowlist`. Use `code_search` with `{"scope":"write"}` to see that set. Each tool name belongs to a single allowlist.
 
@@ -94,7 +104,7 @@ The adapter submits each tool call at most once. Earlier writes can persist when
 
 ## Permissions and limits
 
-Use upstreams whose behavior and credentials you control. The adapter discovers tools at startup and applies the profile to discovery and every dispatch. The default `code_search` scope and `code_read` use eligible tools from `allowlist`. The adapter excludes tools that declare `readOnlyHint: false` or `destructiveHint: true` from that set. Verify that each tool in `allowlist` is read-only when supplying credentials that can write. Restrict upstream account permissions to the intended operations. Catalog change notifications arrive asynchronously. Restart the adapter after changing its tool catalog.
+Use upstreams whose behavior and credentials you control. The adapter applies the profile to tool discovery and every dispatch. The default `code_search` scope and `code_read` use eligible tools from `allowlist`. The adapter excludes tools that declare `readOnlyHint: false` or `destructiveHint: true` from that set. Verify that each tool in `allowlist` is read-only when supplying credentials that can write. Restrict upstream account permissions to the intended operations. Catalog change notifications arrive asynchronously. Restart the adapter after changing its tool catalog.
 
 Each script gets a fresh QuickJS guest in Wasmi. The guest has no network, filesystem, environment variables, or live system clock. The JSON bridge dispatches only allowed tools. Promise results are unsupported.
 

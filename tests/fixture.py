@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 import threading
 from contextlib import suppress
@@ -107,7 +108,7 @@ def tool_result(value):
     return {"content": [], "structuredContent": value}
 
 
-def serve_stdio(fixture):
+def serve_stdio(fixture, hold_initialize=False):
     lock = threading.Lock()
 
     def deliver(response):
@@ -116,6 +117,9 @@ def serve_stdio(fixture):
 
     for line in sys.stdin:
         message = json.loads(line)
+        if hold_initialize and message["method"] == "initialize":
+            fixture.record("initialize", pid=os.getpid())
+            threading.Event().wait(20)
         if (message["method"] == "tools/call"
                 and message["params"]["name"] in WAIT_TOOLS):
             threading.Thread(target=fixture.handle, args=(message, deliver), daemon=True).start()
@@ -160,5 +164,6 @@ def http_server(fixture, token=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--ledger")
+    parser.add_argument("--hold-initialize", action="store_true")
     args = parser.parse_args()
-    serve_stdio(Fixture(args.ledger))
+    serve_stdio(Fixture(args.ledger), args.hold_initialize)

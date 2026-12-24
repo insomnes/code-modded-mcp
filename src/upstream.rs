@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env, io,
     sync::Arc,
     time::Duration,
 };
@@ -12,9 +12,11 @@ use rmcp::{
         CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams,
         ProtocolVersion, SubscriptionFilter, Tool,
     },
-    service::{NotificationContext, RoleClient, RunningService},
+    service::{
+        NotificationContext, RoleClient, RunningService, RxJsonRpcMessage, TxJsonRpcMessage,
+    },
     transport::{
-        TokioChildProcess,
+        TokioChildProcess, Transport,
         streamable_http_client::{
             StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
         },
@@ -22,7 +24,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 
 use crate::{
     codex::CodexAppServer,
@@ -112,7 +114,10 @@ impl Upstream {
     }
 }
 
-pub async fn connect(profile: &Profile) -> Result<(Upstream, Catalog)> {
+pub async fn connect(
+    profile: &Profile,
+    children: &TaskTrackerToken,
+) -> Result<(Upstream, Catalog)> {
     let changed = CancellationToken::new();
     let upstream = if let UpstreamConfig::CodexAppServer {
         server,
@@ -123,13 +128,15 @@ pub async fn connect(profile: &Profile) -> Result<(Upstream, Catalog)> {
         let command = upstream_command(command.as_deref().unwrap_or("codex"), pass_env)?;
         let codex = timeout(
             STARTUP_TIMEOUT,
-            CodexAppServer::connect(command, server, changed.clone()),
+            CodexAppServer::connect(command, server, changed.clone(), children.clone()),
         )
         .await
         .context("Codex App Server initialization timed out")??;
         Upstream::Codex(Arc::new(codex))
     } else {
-        Upstream::Mcp(Arc::new(connect_mcp(profile, changed.clone()).await?))
+        Upstream::Mcp(Arc::new(
+            connect_mcp(profile, changed.clone(), children).await?,
+        ))
     };
     let tools = timeout(
         STARTUP_TIMEOUT,
@@ -167,6 +174,7 @@ fn upstream_command(command: &str, pass_env: &[String]) -> Result<Command> {
 async fn connect_mcp(
     profile: &Profile,
     changed: CancellationToken,
+    children: &TaskTrackerToken,
 ) -> Result<RunningService<RoleClient, UpstreamClient>> {
     let client = UpstreamClient {
         changed: changed.clone(),
@@ -179,8 +187,11 @@ async fn connect_mcp(
         } => {
             let mut child = upstream_command(command, pass_env)?;
             child.args(args);
-            let transport =
-                TokioChildProcess::new(child).context("Cannot start upstream command")?;
+            let process = TokioChildProcess::new(child).context("Cannot start upstream command")?;
+            let transport = StdioTransport {
+                process: Some(process),
+                children: children.clone(),
+            };
             timeout(STARTUP_TIMEOUT, client.serve(transport))
                 .await
                 .context("Upstream stdio initialize timed out")?
@@ -255,6 +266,48 @@ async fn connect_mcp(
         });
     }
     Ok(service)
+}
+
+struct StdioTransport {
+    process: Option<TokioChildProcess>,
+    children: TaskTrackerToken,
+}
+
+impl Transport<RoleClient> for StdioTransport {
+    type Error = io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'static {
+        self.process
+            .as_mut()
+            .expect("open stdio transport")
+            .send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        self.process.as_mut()?.receive().await
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        if let Some(process) = &mut self.process {
+            process.graceful_shutdown().await?;
+            self.process = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        // A cancelled initialize can drop the transport before rmcp calls close.
+        if let Some(mut process) = self.process.take() {
+            self.children.task_tracker().spawn(async move {
+                let _ = process.graceful_shutdown().await;
+            });
+        }
+    }
 }
 
 async fn read_catalog(

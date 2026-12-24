@@ -40,6 +40,9 @@ def main():
         if method == "initialized":
             continue
         if method == "initialize":
+            if ledger.with_suffix(".hold-initialize").exists():
+                record("initialize")
+                time.sleep(20)
             result = {}
         elif method == "config/read":
             result = {"config": {"mcp_servers": {
@@ -66,7 +69,8 @@ def main():
                 "tools": tools,
                 "serverCapabilities": {"tools": {"listChanged": True}},
             }]}
-            if os.environ.get("CODEX_FIXTURE_FAILURE") == "discovery":
+            if (os.environ.get("CODEX_FIXTURE_FAILURE") == "discovery"
+                    or ledger.with_suffix(".unavailable").exists()):
                 result["data"][0]["tools"] = {}
                 result["data"][0]["toolsError"] = "private fixture diagnostic"
         elif method == "mcpServer/tool/call":

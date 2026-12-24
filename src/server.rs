@@ -1,9 +1,6 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use rmcp::{
     ErrorData, ServerHandler,
     model::{
@@ -15,24 +12,25 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio_util::{sync::CancellationToken, task::task_tracker::TaskTrackerToken};
 
 use crate::{
     config::Profile,
     guest::{Execution, Guest, RESULT_BYTES, SCRIPT_BYTES, encode_bounded},
-    upstream::{Access, Catalog, Upstream},
+    upstream::{self, Access, Catalog, Upstream},
 };
 
 const MAX_CONCURRENT_SCRIPTS: usize = 4;
 
 pub struct Adapter {
-    upstream: Upstream,
-    catalog: Catalog,
+    profile: Profile,
+    // Keep shutdown open while a handler can still start an owned upstream.
+    children: TaskTrackerToken,
+    connection: OnceCell<(Upstream, Catalog)>,
+    advertise_write: bool,
     guest: Guest,
     slots: Arc<Semaphore>,
-    call_timeout: Duration,
-    script_timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -62,34 +60,53 @@ struct Script {
 }
 
 impl Adapter {
-    pub fn new(upstream: Upstream, catalog: Catalog, guest: Guest, profile: &Profile) -> Self {
-        Self {
-            upstream,
-            catalog,
+    pub async fn new(guest: Guest, profile: Profile, children: TaskTrackerToken) -> Result<Self> {
+        let (connection, advertise_write) = if profile.lazy_upstream {
+            (None, !profile.write_allowlist.is_empty())
+        } else {
+            let (upstream, catalog) = upstream::connect(&profile, &children).await?;
+            let advertise_write = catalog.has_writes();
+            (Some((upstream, catalog)), advertise_write)
+        };
+        Ok(Self {
+            profile,
+            children,
+            connection: OnceCell::new_with(connection),
+            advertise_write,
             guest,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SCRIPTS)),
-            call_timeout: profile.call_timeout(),
-            script_timeout: profile.script_timeout(),
+        })
+    }
+
+    async fn connection(&self, cancelled: &CancellationToken) -> Result<&(Upstream, Catalog)> {
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => bail!("Request cancelled"),
+            connection = self.connection.get_or_try_init(|| upstream::connect(&self.profile, &self.children)) => connection,
         }
     }
 
-    fn search(&self, args: JsonObject) -> Result<CallToolResult> {
+    async fn search(
+        &self,
+        args: JsonObject,
+        cancelled: CancellationToken,
+    ) -> Result<CallToolResult> {
         let args: Search = serde_json::from_value(args.into())?;
         ensure!(
             (1..=50).contains(&args.limit),
             "Search limit must be between 1 and 50"
         );
+        let (_, catalog) = self.connection(&cancelled).await?;
         ensure!(
-            !self.catalog.changed.is_cancelled(),
+            !catalog.changed.is_cancelled(),
             "Upstream tool catalog is unavailable. Restart the adapter."
         );
         ensure!(
-            args.scope == Access::Read || self.catalog.has_writes(),
+            args.scope == Access::Read || catalog.has_writes(),
             "No write tools are enabled for this profile"
         );
         let query = args.query.to_lowercase();
-        let matches: Vec<_> = self
-            .catalog
+        let matches: Vec<_> = catalog
             .visible(args.scope)
             .filter(|tool| {
                 tool.name.to_lowercase().contains(&query)
@@ -126,9 +143,14 @@ impl Adapter {
     ) -> Result<CallToolResult> {
         let request: Script = serde_json::from_value(args.into())?;
         ensure!(request.code.len() <= SCRIPT_BYTES, "Script exceeds 64 KiB");
+        let (upstream, catalog) = self.connection(&cancelled).await?;
         ensure!(
-            !self.catalog.changed.is_cancelled(),
+            !catalog.changed.is_cancelled(),
             "Upstream tool catalog is unavailable. Restart the adapter."
+        );
+        ensure!(
+            access == Access::Read || catalog.has_writes(),
+            "No write tools are enabled for this profile"
         );
         let slot = self
             .slots
@@ -136,16 +158,16 @@ impl Adapter {
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("All script slots are busy"))?;
         let guest = self.guest.clone();
-        let deadline = Instant::now() + self.script_timeout;
+        let deadline = Instant::now() + self.profile.script_timeout();
         let cancelled = cancelled.child_token();
         let _cancel_guard = cancelled.clone().drop_guard();
         let execution = Execution::new(
-            self.upstream.clone(),
-            self.catalog.clone(),
+            upstream.clone(),
+            catalog.clone(),
             access,
             cancelled,
             deadline,
-            self.call_timeout,
+            self.profile.call_timeout(),
         );
         let value = tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -201,7 +223,7 @@ impl ServerHandler for Adapter {
             )
             .with_annotations(readonly),
         ];
-        if self.catalog.has_writes() {
+        if self.advertise_write {
             tools.push(
                 Tool::new(
                     "code_write",
@@ -221,9 +243,9 @@ impl ServerHandler for Adapter {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
         let result = match request.name.as_ref() {
-            "code_search" => self.search(args),
+            "code_search" => self.search(args, context.ct).await,
             "code_read" => self.run_script(Access::Read, args, context.ct).await,
-            "code_write" if self.catalog.has_writes() => {
+            "code_write" if self.advertise_write => {
                 self.run_script(Access::Write, args, context.ct).await
             }
             _ => return Err(ErrorData::method_not_found::<CallToolRequestMethod>()),

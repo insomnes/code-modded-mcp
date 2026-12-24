@@ -8,6 +8,7 @@ use std::{env, path::Path};
 
 use anyhow::{Result, ensure};
 use rmcp::{ServiceExt, transport::stdio};
+use tokio_util::task::TaskTracker;
 
 use crate::{config::Profile, guest::Guest, server::Adapter};
 
@@ -28,10 +29,17 @@ async fn main() -> Result<()> {
     );
     let profile = Profile::load(Path::new(&args[1]))?;
     let guest = Guest::compile()?;
-    let (upstream, catalog) = upstream::connect(&profile).await?;
-    let server = Adapter::new(upstream, catalog, guest, &profile)
-        .serve(stdio())
-        .await?;
-    server.waiting().await?;
-    Ok(())
+    let children = TaskTracker::new();
+    let result = async {
+        let server = Adapter::new(guest, profile, children.token())
+            .await?
+            .serve(stdio())
+            .await?;
+        server.waiting().await?;
+        Ok(())
+    }
+    .await;
+    children.close();
+    children.wait().await;
+    result
 }

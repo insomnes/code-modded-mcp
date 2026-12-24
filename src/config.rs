@@ -12,6 +12,8 @@ pub const MAX_OVERALL_MS: u64 = 30_000;
 pub struct Profile {
     pub upstream: UpstreamConfig,
     #[serde(default)]
+    pub lazy_upstream: bool,
+    #[serde(default)]
     pub allowlist: BTreeSet<String>,
     #[serde(default)]
     pub write_allowlist: BTreeSet<String>,

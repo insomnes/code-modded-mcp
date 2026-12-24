@@ -16,6 +16,18 @@ BINARY = Path(os.environ.get("ADAPTER_BIN", ROOT / "target/debug/code-modded-mcp
 FIXTURE = Path(__file__).with_name("fixture.py")
 
 
+def wait_for_process_exit(pid):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Owned upstream process {pid} is still present")
+        time.sleep(0.01)
+
+
 class Mcp:
     def __init__(self, command, env=None):
         self.process = subprocess.Popen(
@@ -23,6 +35,7 @@ class Mcp:
             stderr=subprocess.PIPE, env=env,
         )
         self.responses = queue.Queue()
+        self.pending_responses = {}
         self.next_id = 0
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
@@ -32,10 +45,12 @@ class Mcp:
             self.responses.put(json.loads(line))
         self.responses.put(None)
 
-    def close(self):
+    def close(self, timeout=5):
+        if self.process.stdin.closed:
+            return
         self.process.stdin.close()
         try:
-            self.process.wait(timeout=5)
+            self.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=5)
@@ -58,13 +73,18 @@ class Mcp:
         return self.next_id
 
     def response(self, request_id, timeout=8):
+        if request_id in self.pending_responses:
+            return self.pending_responses.pop(request_id)
         deadline = time.monotonic() + timeout
         while True:
             message = self.responses.get(timeout=max(0, deadline - time.monotonic()))
             if message is None:
                 raise AssertionError(f"Adapter exited: {self.process.stderr.read()}")
-            if message.get("id") == request_id:
+            response_id = message.get("id")
+            if response_id == request_id:
                 return message
+            if response_id is not None:
+                self.pending_responses[response_id] = message
 
     def request(self, method, params):
         reply = self.response(self.request_id(method, params))
@@ -93,16 +113,42 @@ class Mcp:
         return result["structuredContent"]["value"]
 
 
+class LazyHttpFixture(Fixture):
+    def __init__(self, ledger):
+        super().__init__(ledger)
+        self.initializing = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+        self.available = True
+
+    def handle(self, message, deliver):
+        if message["method"] == "initialize":
+            self.record("initialize")
+            self.initializing.set()
+            if not self.release.wait(8):
+                raise RuntimeError("The test did not release upstream initialization")
+            if not self.available:
+                deliver({"jsonrpc": "2.0", "id": message["id"], "error": {
+                    "code": -32603, "message": "Fixture unavailable",
+                }})
+                return
+        elif message["method"] == "tools/list":
+            self.record("catalog", cursor=message.get("params", {}).get("cursor"))
+        super().handle(message, deliver)
+
+
 class PublicBoundary(unittest.TestCase):
-    def configure(self, transport, call_ms=1500, script_ms=3500, extra_names=(), write_names=()):
+    def configure(self, transport, call_ms=1500, script_ms=3500, extra_names=(), write_names=(),
+                  *, lazy=False, fixture_factory=Fixture, stdio_args=()):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.ledger = work / "requests.jsonl"
         env = dict(os.environ, FIXTURE_BEARER="synthetic-test-token")
         if transport == "stdio":
             options = f'transport = "stdio"\ncommand = {json.dumps(sys.executable)}\n'
-            options += f"args = {json.dumps([str(FIXTURE), '--ledger', str(self.ledger)])}\n"
+            options += f"args = {json.dumps([str(FIXTURE), '--ledger', str(self.ledger), *stdio_args])}\n"
         else:
-            server = http_server(Fixture(self.ledger), env["FIXTURE_BEARER"])
+            self.fixture = fixture_factory(self.ledger)
+            server = http_server(self.fixture, env["FIXTURE_BEARER"])
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self.addCleanup(server.server_close)
@@ -114,8 +160,9 @@ class PublicBoundary(unittest.TestCase):
         profile = work / "profile.toml"
         names = [name for name in names if name not in write_names]
         writes = f"write_allowlist = {json.dumps(write_names)}\n" if write_names else ""
+        mode = "lazy_upstream = true\n" if lazy else ""
         profile.write_text(
-            f"allowlist = {json.dumps(names)}\n{writes}[upstream]\n{options}"
+            f"{mode}allowlist = {json.dumps(names)}\n{writes}[upstream]\n{options}"
             f"[limits]\ncall_timeout_ms = {call_ms}\nscript_timeout_ms = {script_ms}\n",
             encoding="utf-8",
         )
@@ -263,6 +310,90 @@ class PublicBoundary(unittest.TestCase):
 
     def test_streamable_http_write_boundary(self):
         self.check_write_transport("streamable_http")
+
+    def test_lazy_http_shares_initialization_across_first_calls(self):
+        self.configure("streamable_http", lazy=True, fixture_factory=LazyHttpFixture)
+        mcp = self.adapter
+        names = ["code_search", "code_read"]
+        self.assertEqual([t["name"] for t in mcp.request("tools/list", {})["tools"]], names)
+        self.assertEqual(self.entries(), [])
+
+        self.fixture.release.clear()
+        try:
+            read = mcp.request_id("tools/call", {"name": "code_read", "arguments": {
+                "code": 'return mcp.call("fixture_echo", {value: 42}).result.structuredContent;',
+            }})
+            self.assertTrue(self.fixture.initializing.wait(5))
+            search = mcp.request_id("tools/call", {"name": "code_search", "arguments": {}})
+            self.assertEqual([t["name"] for t in mcp.request("tools/list", {})["tools"]], names)
+        finally:
+            self.fixture.release.set()
+
+        read_result = mcp.response(read)["result"]
+        self.assertEqual(read_result["structuredContent"]["value"], {"arguments": {"value": 42}})
+        catalog = mcp.response(search)["result"]["structuredContent"]
+        self.assertEqual([t["name"] for t in catalog["tools"]],
+                         ["fixture_echo", "fixture_error", "fixture_large", "fixture_wait"])
+        self.assertEqual(mcp.tool("code_search", {})["structuredContent"], catalog)
+        self.assertEqual([entry["event"] for entry in self.entries()],
+                         ["initialize", "catalog", "catalog", "call"])
+
+    def test_lazy_http_retries_initialization_but_never_retries_a_dispatched_write(self):
+        self.configure("streamable_http", lazy=True, fixture_factory=LazyHttpFixture, call_ms=500,
+                       extra_names=["fixture_state"],
+                       write_names=["fixture_missing", "fixture_write", "fixture_write_timeout"])
+        mcp = self.adapter
+        tools = mcp.request("tools/list", {})["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["code_search", "code_read", "code_write"])
+        self.assertEqual(self.entries(), [])
+
+        self.fixture.available = False
+        write = 'return mcp.call("fixture_write", {value: 42}).ok;'
+        result = mcp.evaluate(write, "code_write")
+        self.assertTrue(result["isError"], result)
+        self.assertIn("Upstream HTTP initialize failed", result["content"][0]["text"])
+        self.assertEqual(self.entries(), [{"event": "initialize"}])
+
+        self.fixture.available = True
+        self.assertTrue(mcp.value(write, "code_write"))
+        self.assertEqual(mcp.value("""
+            return mcp.call("fixture_write", {value: 99}).error.code;
+        """), "tool_denied")
+        self.assertEqual(mcp.value("""
+            return ["fixture_missing", "fixture_unmarked_write"].map(
+                name => mcp.call(name, {value: 99}).error.code);
+        """, "code_write"), ["tool_denied", "tool_denied"])
+        self.assertEqual(mcp.value("""
+            return mcp.call("fixture_write_timeout", {value: 17}).error.code;
+        """, "code_write"), "call_timeout")
+        self.assertEqual(mcp.value('return mcp.call("fixture_state", {}).result.structuredContent.value;'), 17)
+        self.assertEqual([e["name"] for e in self.entries() if e["event"] == "call"],
+                         ["fixture_write", "fixture_write_timeout", "fixture_state"])
+        self.assertEqual(sum(e["event"] == "initialize" for e in self.entries()), 2)
+
+    def test_lazy_advertises_configured_write_with_no_live_match(self):
+        self.configure("streamable_http", lazy=True, fixture_factory=LazyHttpFixture,
+                       write_names=["fixture_missing"])
+        mcp = self.adapter
+        names = ["code_search", "code_read", "code_write"]
+        self.assertEqual([t["name"] for t in mcp.request("tools/list", {})["tools"]], names)
+        self.assertEqual(self.entries(), [])
+        result = mcp.evaluate('return mcp.call("fixture_missing", {value: 42});', "code_write")
+        self.assertTrue(result["isError"], result)
+        self.assertIn("No write tools are enabled", result["content"][0]["text"])
+        self.assertEqual([t["name"] for t in mcp.request("tools/list", {})["tools"]], names)
+        self.assertEqual([entry["event"] for entry in self.entries()],
+                         ["initialize", "catalog", "catalog"])
+
+    def test_lazy_stdio_shutdown_during_initialization(self):
+        self.configure("stdio", lazy=True, stdio_args=["--hold-initialize"])
+        mcp = self.adapter
+        mcp.request_id("tools/call", {"name": "code_search", "arguments": {}})
+        upstream = self.wait_for_entry(lambda e: e["event"] == "initialize")
+        # The MCP service drains requests, then the stdio transport shuts down.
+        mcp.close(timeout=15)
+        self.assertEqual(mcp.process.returncode, 0)
+        wait_for_process_exit(upstream["pid"])
 
     def test_undiscovered_write_tool_keeps_write_disabled(self):
         self.configure("stdio", write_names=["fixture_missing"])
