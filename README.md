@@ -62,7 +62,7 @@ Enable `accept_single_resource_array` for servers that return `resource` as a JS
 
 Create the credential directory outside the checkout with mode `0700` and set the absolute file path in the profile. Run the login command.
 
-```fish
+```bash
 code-modded-mcp login --profile /path/to/profile.toml
 ```
 
@@ -145,7 +145,7 @@ The defaults allow eight upstream calls per script, ten seconds per call, and a 
 
 Install Rust 1.100 or newer and download [WASI SDK 32](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-32) for your platform. Set the path to the extracted SDK and run the guest build before compiling the Rust binary.
 
-```fish
+```bash
 env WASI_SDK_PATH=/path/to/wasi-sdk ./scripts/build-guest.sh
 cargo build --locked --release
 ```
