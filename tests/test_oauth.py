@@ -176,6 +176,11 @@ class Provider:
                         provider.events.append("unauthenticated")
                         self.respond(401, **{"WWW-Authenticate": 'Bearer error="invalid_token"'})
                         return
+                    if (message["method"] == "initialize"
+                            and message["params"]["protocolVersion"] != "2025-11-25"):
+                        self.respond(400, {"jsonrpc": "2.0", "id": message["id"],
+                                           "error": {"code": -32602, "message": "Invalid params"}})
+                        return
                     values = []
                     provider.mcp.handle(message, values.append)
                     if message.get("params", {}).get("name") == "fixture_write":

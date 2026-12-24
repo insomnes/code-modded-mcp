@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
     ClientHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams,
-        ProtocolVersion, SubscriptionFilter, Tool,
+        CallToolRequestParams, CallToolResult, ClientConfig, ListToolsResult,
+        PaginatedRequestParams, ProtocolVersion, SubscriptionFilter, Tool,
     },
     service::{
         NotificationContext, RoleClient, RunningService, RxJsonRpcMessage, TxJsonRpcMessage,
@@ -89,6 +89,13 @@ pub struct UpstreamClient {
 }
 
 impl ClientHandler for UpstreamClient {
+    fn get_info(&self) -> ClientConfig {
+        // Direct upstreams use initialize. Newer revisions use server/discover.
+        let mut config = ClientConfig::default();
+        config.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
+        config
+    }
+
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
         self.changed.cancel();
     }
